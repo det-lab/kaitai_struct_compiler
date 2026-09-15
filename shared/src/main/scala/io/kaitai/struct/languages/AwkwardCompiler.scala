@@ -1361,12 +1361,24 @@ class AwkwardCompiler(
   //<editor-fold desc="switching: true version">
 
   override def switchStart(id: Identifier, on: Ast.expr): Unit = {
-    // Initialize the UnionBuilder
-    outSrc.puts(
-      s"auto& ${idToStr(id)}_unionbuilder = " +
-      s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();"
-      else nameList.last + "_builder.content<Field_" + nameList.last + "::" + nameList.last + "A__Z" + idToStr(id) + ">();"}"
-    )
+    // Initialize the UnionBuilder (or the IndexedOption builder for a switch
+    // with an empty case, where the empty value is a missing (None) element).
+    val fieldKey = nameList.last + "A__Z" + idToStr(id)
+    val unionState = checkUnion.getOrElse(fieldKey, "")
+    if (unionState.startsWith("parent_option")) {
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_indexedoptionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + fieldKey + ">();"}"
+      )
+      if (unionState == "parent_option_union") {
+        outSrc.puts(s"auto& ${idToStr(id)}_unionbuilder = ${idToStr(id)}_indexedoptionbuilder.content();")
+      }
+    } else {
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_unionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + nameList.last + "A__Z" + idToStr(id) + ">();"}"
+      )
+    }
     outSrc.puts(s"switch (${expression(on)}) {")
   }
 
