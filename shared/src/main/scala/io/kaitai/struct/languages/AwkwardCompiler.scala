@@ -535,7 +535,7 @@ class AwkwardCompiler(
   }
 
   override def readFooter(): Unit = {
-    instancesMap(nameList.last).foreach { instSpec =>
+    instancesMap.getOrElse(nameList.last, Set.empty).foreach { instSpec =>
       val instName = idToStr(instSpec.id)
       val enumMapClass = instSpec match {
         case vis: ValueInstanceSpec =>
@@ -809,20 +809,40 @@ class AwkwardCompiler(
       case _ => false
     }
     isIndexedOption = attrIndexedOption
+    currId = idToStr(id)
+    // An empty switch case (zero-field user type) cannot be represented as a
+    // zero-field Record, so it is emitted as a missing (None) IndexedOption
+    // element: mark the element invalid and read nothing.
+    dataType match {
+      case ut: UserType if isEmptyUserType(ut) &&
+        checkUnion.getOrElse(nameList.last + "A__Z" + ut.name.head + "__case__" + idToStr(id), "").contains("empty_") =>
+        outSrc.puts(s"${idToStr(id)}_indexedoptionbuilder.append_invalid();")
+        isAttrRepeat = prevAttrRepeat
+        isIndexedOption = false
+        return
+      case _ =>
+    }
     dataType match {
       case ut: UserType =>
-        if (checkUnion.getOrElse(nameList.last + "A__Z" + ut.name.head + "__case__" + idToStr(id), "").contains("child_")) {
-          outSrc.puts(s"${idToStr(id)}_unionbuilder.append_content<${checkUnion(nameList.last + "A__Z" + ut.name.head + "__case__" + idToStr(id)).split("_").last}>();")
+        val fieldKey = nameList.last + "A__Z" + idToStr(id)
+        val childKey = nameList.last + "A__Z" + ut.name.head + "__case__" + idToStr(id)
+        val unionState = checkUnion.getOrElse(childKey, "")
+        val isOptionUnion = checkUnion.getOrElse(fieldKey, "").startsWith("parent_option")
+        if (isOptionUnion) {
+          outSrc.puts(s"${idToStr(id)}_indexedoptionbuilder.append_valid();")
         }
-        val unionIndex = checkUnion.getOrElse(nameList.last + "A__Z" + ut.name.head + "__case__" + idToStr(id), "")
+        if (unionState.contains("child_")) {
+          outSrc.puts(s"${idToStr(id)}_unionbuilder.append_content<${unionState.split("_").last}>();")
+        }
         outSrc.puts(
-          s"auto& ${ut.name.head}_recordbuilder = ${nameList.last}_builder.content<Field_${nameList.last}::${nameList.last + "A__Z" + idToStr(id)}>()" +
-          s"${if (isIndexedOption) ".content()" else ""}" +
+          s"auto& ${rawBuilderName(id, dataType)}_recordbuilder = ${nameList.last}_builder.content<Field_${nameList.last}::${fieldKey}>()" +
           s"${if (isAttrRepeat) ".content()" else ""}" +
-          s"${if (unionIndex.contains("child")) ".content<" + unionIndex.split("_").last + ">()" else ""}" + 
+          s"${if (isOptionUnion) ".content()" else ""}" +
+          s"${if (isIndexedOption) ".content()" else ""}" +
+          s"${if (unionState.contains("child")) ".content<" + unionState.split("_").last + ">()" else ""}" +
           s";"
         )
-        if (isIndexedOption) {
+        if (isIndexedOption || isOptionUnion) {
           typeName = ut.name.head
         }
       case _ =>
@@ -836,7 +856,14 @@ class AwkwardCompiler(
         case Int1Type(_) | IntMultiType(_, _, _) | FloatMultiType(_, _) | BitsType(_, _) |
           _: BooleanType | CalcIntType | CalcFloatType  =>
           // Prints the C++ strings for appending the primitive data type to the Layoutbuilder.
-          if (rep == NoRepeat) {
+          val primitiveUnionIndex = checkUnion.getOrElse(nameList.last + "A__Z" + dataType.toString + "__case__" + idToStr(id), "")
+          if (primitiveUnionIndex.contains("child_")) {
+            // A switch over primitive types is represented as a Union of NumpyBuilder
+            // members; select the matching member before appending.
+            val unionMember = primitiveUnionIndex.split("_").last
+            outSrc.puts(s"${idToStr(id)}_unionbuilder.append_content<$unionMember>();")
+            outSrc.puts(s"auto& ${idToStr(id)}_builder = ${idToStr(id)}_unionbuilder.content<$unionMember>();")
+          } else if (rep == NoRepeat) {
             if (isIndexedOption)
               outSrc.puts(s"auto& ${idToStr(id)}_builder = ${idToStr(id)}_indexedoptionbuilder.content();")
             else
@@ -898,6 +925,7 @@ class AwkwardCompiler(
             s"BuilderType>().content<Field_${nameList.last}::${nameList.last}A__Z${idToStr(id)}>()" +
             s"${if (isIndexedOption) ".content()" else ""}" +
             s"${if (isAttrRepeat) ".content()" else ""}" +
+            s"${if (checkUnion.getOrElse(nameList.last + "A__Z" + idToStr(id), "").startsWith("parent_option")) ".content()" else ""}" +
             s"${if (unionIndex.contains("child")) ".content<" + unionIndex.split("_").last + ">()" else ""}" + 
             s");" else ""}"
         case enumType: EnumType =>
@@ -1259,7 +1287,7 @@ class AwkwardCompiler(
       case BitsType(width: Int, bitEndian) =>
         s"$io->read_bits_int_${bitEndian.toSuffix}($width)"
       case t: UserType =>
-        val addParams = s"${t.name.head}_recordbuilder, " + Utils.join(t.args.map((a) => translator.translate(a)), "", ", ", ", ")
+        val addParams = s"${currId}_recordbuilder, " + Utils.join(t.args.map((a) => translator.translate(a)), "", ", ", ", ")
         val addArgs = if (t.isOpaque) {
           ""
         } else {
@@ -1333,12 +1361,24 @@ class AwkwardCompiler(
   //<editor-fold desc="switching: true version">
 
   override def switchStart(id: Identifier, on: Ast.expr): Unit = {
-    // Initialize the UnionBuilder
-    outSrc.puts(
-      s"auto& ${idToStr(id)}_unionbuilder = " +
-      s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();"
-      else nameList.last + "_builder.content<Field_" + nameList.last + "::" + nameList.last + "A__Z" + idToStr(id) + ">();"}"
-    )
+    // Initialize the UnionBuilder (or the IndexedOption builder for a switch
+    // with an empty case, where the empty value is a missing (None) element).
+    val fieldKey = nameList.last + "A__Z" + idToStr(id)
+    val unionState = checkUnion.getOrElse(fieldKey, "")
+    if (unionState.startsWith("parent_option")) {
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_indexedoptionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + fieldKey + ">();"}"
+      )
+      if (unionState == "parent_option_union") {
+        outSrc.puts(s"auto& ${idToStr(id)}_unionbuilder = ${idToStr(id)}_indexedoptionbuilder.content();")
+      }
+    } else {
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_unionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + nameList.last + "A__Z" + idToStr(id) + ">();"}"
+      )
+    }
     outSrc.puts(s"switch (${expression(on)}) {")
   }
 
@@ -1371,9 +1411,32 @@ class AwkwardCompiler(
   //<editor-fold desc="switching: emulation with ifs">
 
   override def switchIfStart(id: Identifier, on: Ast.expr, onType: DataType): Unit = {
+    val fieldKey = nameList.last + "A__Z" + idToStr(id)
+    val unionState = checkUnion.getOrElse(fieldKey, "")
+    val isUnionOption = unionState == "parent_option_union"
+    val isSingleOption = unionState == "parent_option_single"
     outSrc.puts("{")
     outSrc.inc
     outSrc.puts(s"${kaitaiType2NativeType(onType)} on = ${expression(on)};")
+    if (isSingleOption) {
+      // IndexedOption<Record|Numpy> (no Union): declare the option builder.
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_indexedoptionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + fieldKey + ">();"}"
+      )
+    } else if (isUnionOption) {
+      // ListOffset< IndexedOption< Union > >: declare the option and union builders.
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_indexedoptionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + fieldKey + ">();"}"
+      )
+      outSrc.puts(s"auto& ${idToStr(id)}_unionbuilder = ${idToStr(id)}_indexedoptionbuilder.content();")
+    } else {
+      outSrc.puts(
+        s"auto& ${idToStr(id)}_unionbuilder = " +
+        s"${if (isAttrRepeat) idToStr(id) + "_listoffsetbuilder.content();" else nameList.last + "_builder.content<Field_" + nameList.last + "::" + fieldKey + ">();"}"
+      )
+    }
   }
 
   override def switchIfCaseFirstStart(condition: Ast.expr): Unit = {
@@ -1609,6 +1672,34 @@ class AwkwardCompiler(
   }
 
   /**
+    * True if the given type refers to a user-defined type with no fields
+    * (i.e. an "empty" type such as `empty_type`), which is used in switch
+    * statements to mean "read nothing". Such types cannot be represented as
+    * a zero-field Record by the Awkward LayoutBuilder, so they must be
+    * handled as a missing (None) IndexedOption element instead.
+    * @param dt the type to inspect
+    * @return true if dt is a user-defined type with an empty `seq`
+    */
+  def isEmptyUserType(dt: DataType): Boolean = dt match {
+    case ut: UserType => builderMap.get(ut.name.head).exists(_.seq.isEmpty)
+    case _ => false
+  }
+
+  /**
+    * Returns the base name of the recordbuilder variable for a field, with the
+    * `_raw_` prefix for fields parsed from a byte buffer (UserTypeFromBytes),
+    * matching the name the generated constructor uses.
+    * @param id the field identifier
+    * @param dataType the field data type
+    * @return the builder variable base name
+    */
+  def rawBuilderName(id: Identifier, dataType: DataType): String =
+    (dataType match {
+      case _: UserTypeFromBytes => "_raw_"
+      case _ => ""
+    }) + idToStr(id)
+
+  /**
     * Uses the information in builderMap to create the builder structure based on the data type.
     * @param builder the current RecordBuilder to be filled.
     * @param key the path to search in the builderMap.
@@ -1639,35 +1730,86 @@ class AwkwardCompiler(
             }
           case switchType: SwitchType =>
             // for SwitchType, UnionBuilder will be generated.
-            builder.fields += cs.name.last + "A__Z" + idToStr(el.id)
-            var builderContent = checkRepeat(el.cond.repeat, UnionBuilder(ListBuffer()))
-            builder.contents += checkOption(el,builderContent)
-            checkUnion(cs.name.last + "A__Z" + idToStr(el.id)) = "parent"
-            val unionBuilder = unwrapUnionBuilder(builder.contents.last)
-            switchType.cases.values.zipWithIndex.foreach { case (dataType, index) =>
-              dataType match {
-                case ut: UserType =>
-                  checkUnion(cs.name.last + "A__Z" + ut.name.head + "__case__" + idToStr(el.id)) = "child_" + index
-                  var builderContent = checkRepeat(NoRepeat, RecordBuilder(ListBuffer(), ListBuffer(), ut.name.head))
-                  unionBuilder.contents += builderContent
+            val fieldName = cs.name.last + "A__Z" + idToStr(el.id)
+            builder.fields += fieldName
+            val nonEmptyCases = switchType.cases.values.filterNot(isEmptyUserType)
+            val hasEmptyCase = switchType.cases.values.exists(isEmptyUserType)
+            if (hasEmptyCase && nonEmptyCases.size <= 1) {
+              // A switch with an empty case and at most one non-empty case is a
+              // per-element IndexedOption of that single builder (no Union, which
+              // Awkward requires to have >=2 members). The empty case is None.
+              val singleBuilder: LayoutBuilder = nonEmptyCases.headOption match {
+                case Some(ut: UserType) => RecordBuilder(ListBuffer(), ListBuffer(), ut.name.head)
+                case Some(other) => NumpyBuilder(kaitaiType2NativeType(other))
+                case None => NumpyBuilder("uint8_t")
+              }
+              builder.contents += checkOption(el, checkRepeat(el.cond.repeat, IndexedOptionBuilder("int64_t", singleBuilder)))
+              checkUnion(fieldName) = "parent_option_single"
+              switchType.cases.values.zipWithIndex.foreach { case (dataType, index) =>
+                dataType match {
+                  case ut: UserType if isEmptyUserType(ut) =>
+                    // Empty case: represent as a missing (None) element.
+                    checkUnion(cs.name.last + "A__Z" + ut.name.head + "__case__" + idToStr(el.id)) = "empty_" + index
+                    instancesMap.getOrElseUpdate(ut.name.head, Set.empty)
+                    val emptyRecord = RecordBuilder(ListBuffer(), ListBuffer(), ut.name.head)
+                    emptyRecord.UserDefinedMap()
+                    builderTypeMap(ut.name.head) = s"using ${ut.name.head.capitalize}BuilderType = RecordBuilder<>;"
+                  case ut: UserType =>
+                    checkUnion(cs.name.last + "A__Z" + ut.name.head + "__case__" + idToStr(el.id)) = "single"
+                    createBuilderStructure(singleBuilder.asInstanceOf[RecordBuilder], ut.name.head)
+                  case prim =>
+                    checkUnion(cs.name.last + "A__Z" + prim.toString + "__case__" + idToStr(el.id)) = "single"
+                  case _ =>
+                }
+              }
+            } else {
+              val union = UnionBuilder(ListBuffer())
+              val unionWithOption: LayoutBuilder =
+                if (hasEmptyCase) IndexedOptionBuilder("int64_t", union) else union
+              builder.contents += checkOption(el, checkRepeat(el.cond.repeat, unionWithOption))
+              checkUnion(fieldName) = if (hasEmptyCase) "parent_option_union" else "parent"
+              val unionBuilder = unwrapUnionBuilder(builder.contents.last)
+              var nonEmptyIndex = 0
+              switchType.cases.values.zipWithIndex.foreach { case (dataType, index) =>
+                dataType match {
+                  case ut: UserType if isEmptyUserType(ut) =>
+                    // Empty case: represent as a missing (None) element.
+                    checkUnion(cs.name.last + "A__Z" + ut.name.head + "__case__" + idToStr(el.id)) = "empty_" + index
+                    instancesMap.getOrElseUpdate(ut.name.head, Set.empty)
+                    val emptyRecord = RecordBuilder(ListBuffer(), ListBuffer(), ut.name.head)
+                    emptyRecord.UserDefinedMap()
+                    builderTypeMap(ut.name.head) = s"using ${ut.name.head.capitalize}BuilderType = RecordBuilder<>;"
+                  case ut: UserType =>
+                    checkUnion(cs.name.last + "A__Z" + ut.name.head + "__case__" + idToStr(el.id)) = "child_" + nonEmptyIndex
+                    var builderContent = checkRepeat(NoRepeat, RecordBuilder(ListBuffer(), ListBuffer(), ut.name.head))
+                    unionBuilder.contents += builderContent
+                    nonEmptyIndex += 1
 
-                  unionBuilder.contents.last match {
-                    case recordBuilder: AwkwardCompiler.this.RecordBuilder =>
-                      createBuilderStructure(recordBuilder, ut.name.head)
-                    case listOffsetBuilder: AwkwardCompiler.this.ListOffsetBuilder =>
-                      listOffsetBuilder.content match {
-                        case rb: AwkwardCompiler.this.RecordBuilder =>
-                          createBuilderStructure(rb, ut.name.head)
-                        case ib: AwkwardCompiler.this.IndexedOptionBuilder =>
-                          createBuilderStructure(ib.content.asInstanceOf[RecordBuilder], ut.name.head)
-                        case _ =>
-                      }
-                    case indexedOptionBuilder: AwkwardCompiler.this.IndexedOptionBuilder =>
-                      createBuilderStructure(indexedOptionBuilder.content.asInstanceOf[RecordBuilder], ut.name.head)
-                    case unsupportedBuilder => throw new UnsupportedOperationException(s"Unsupported builder: $unsupportedBuilder")
-            }
-          case _ =>
-      }
+                    unionBuilder.contents.last match {
+                      case recordBuilder: AwkwardCompiler.this.RecordBuilder =>
+                        createBuilderStructure(recordBuilder, ut.name.head)
+                      case listOffsetBuilder: AwkwardCompiler.this.ListOffsetBuilder =>
+                        listOffsetBuilder.content match {
+                          case rb: AwkwardCompiler.this.RecordBuilder =>
+                            createBuilderStructure(rb, ut.name.head)
+                          case ib: AwkwardCompiler.this.IndexedOptionBuilder =>
+                            createBuilderStructure(ib.content.asInstanceOf[RecordBuilder], ut.name.head)
+                          case _ =>
+                        }
+                      case indexedOptionBuilder: AwkwardCompiler.this.IndexedOptionBuilder =>
+                        createBuilderStructure(indexedOptionBuilder.content.asInstanceOf[RecordBuilder], ut.name.head)
+                      case unsupportedBuilder => throw new UnsupportedOperationException(s"Unsupported builder: $unsupportedBuilder")
+                    }
+                  case Int1Type(_) | IntMultiType(_, _, _) | FloatMultiType(_, _) | BitsType(_, _) |
+                    _: BooleanType | CalcIntType | CalcFloatType =>
+                    // switch over primitive types: each case is a NumpyBuilder member
+                    // of the union, keyed by the data type so the parse can select it.
+                    checkUnion(cs.name.last + "A__Z" + dataType.toString + "__case__" + idToStr(el.id)) = "child_" + nonEmptyIndex
+                    unionBuilder.contents += NumpyBuilder(kaitaiType2NativeType(dataType))
+                    nonEmptyIndex += 1
+                  case _ =>
+                }
+              }
             }
           case Int1Type(_) | IntMultiType(_, _, _) | FloatMultiType(_, _) | BitsType(_, _) |
            _: BooleanType | CalcIntType | CalcFloatType  =>
